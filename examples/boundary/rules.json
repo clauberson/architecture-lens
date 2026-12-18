@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "default": "allow",
+  "rules": [
+    {"id": "web-must-not-use-db", "effect": "deny", "from": "example.web", "to": "example.db"},
+    {"id": "web-may-use-service", "effect": "allow", "from": "example.web", "to": "example.service"},
+    {"id": "service-may-use-db", "effect": "allow", "from": "example.service", "to": "example.db"}
+  ]
+}
