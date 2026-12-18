@@ -5,7 +5,7 @@ All items below are planned, not released. Milestones are scope-based, not dated
 ## 0.1.0 — Static inventory
 
 - [x] **Replace line heuristic with a parser-backed Java extractor** — Select maintained Java parser, document license and version support, extract packages/imports and source locations without running builds.
-- [ ] **Document source analysis trust boundary** — Define local-only analysis, symlink handling, resource limits, generated code exclusions and sensitive output handling.
+- [x] **Document source analysis trust boundary** — Define local-only analysis, symlink handling, resource limits, generated code exclusions and sensitive output handling.
 - [ ] **Build a synthetic Java multi-module fixture** — Create small Maven source tree with known allowed/forbidden dependencies and cyclic package relationships.
 
 ## 0.2.0 — Architecture graph
