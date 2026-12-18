@@ -11,7 +11,7 @@ All items below are planned, not released. Milestones are scope-based, not dated
 ## 0.2.0 — Architecture graph
 
 - [ ] **Resolve package dependencies and detect cycles** — Map internal imports to known packages and distinguish external/unresolved edges; implement deterministic SCC cycle detection.
-- [ ] **Add configurable security boundary rules** — Support explicit layer/module allow and deny policies for sensitive package boundaries; report rule and source evidence.
+- [x] **Add configurable security boundary rules** — Support explicit layer/module allow and deny policies for sensitive package boundaries; report rule and source evidence.
 
 ## 0.3.0 — Change review
 
