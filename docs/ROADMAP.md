@@ -16,6 +16,6 @@ All items below are planned, not released. Milestones are scope-based, not dated
 ## 0.3.0 — Change review
 
 - [x] **Compare base and head architecture inventories** — Generate added/removed edges and policy changes across two source trees or offline reports.
-- [ ] **Create least-privilege GitHub Actions example** — Document a read-only CI integration for architecture diff using synthetic fixtures; avoid executing untrusted PR code with secrets.
+- [x] **Create least-privilege GitHub Actions example** — Document a read-only CI integration for architecture diff using synthetic fixtures; avoid executing untrusted PR code with secrets.
 
 Release gates: passing CI, reviewed security boundaries, reproducible demo, updated changelog and honest limitations. No production readiness claim without evidence.

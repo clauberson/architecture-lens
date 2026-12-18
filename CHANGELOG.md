@@ -9,5 +9,6 @@
 - Parser-backed Java extractor (standard-library lexer plus compilation-unit header parser, ADR-002) replacing the line heuristic: comments, strings and text blocks can no longer fake declarations, multiline declarations are found, and malformed files fail closed with file/line evidence and exit `2`.
 - Base/head architecture diff (`--compare BASE`, `--format json|markdown`) across source trees or offline inventory/graph reports: deterministic packages/edges/cycles added, removed, changed, new and resolved, possible package renames flagged without claiming proof, missing evidence marked, policy and violation changes with `--rules` or `--base-rules`/`--head-rules`, opt-in `--fail-on-new-cycles`/`--fail-on-new-violations` CI gating and a synthetic base/head fixture.
 - Bilingual documentation, tests, CI and security policy.
+- Least-privilege GitHub Actions example for report-only architecture diffs on pull requests, with a locally reproducible synthetic demo, adoption checklist and static workflow guards.
 
 No versioned release has been published.

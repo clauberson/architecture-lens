@@ -1,0 +1,46 @@
+# Example only - copy to .github/workflows/architecture-diff.yml to adopt.
+# Uses only the untrusted-PR trigger, never its privileged target variant.
+# No repository secrets, no write permissions, no execution of PR code.
+name: Architecture diff (least privilege)
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  architecture-diff:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      # Trusted: the analyzer and rules come from the base branch only.
+      - name: Check out trusted base (analyzer and rules)
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 pinned revision
+        with:
+          ref: ${{ github.base_ref }}
+          path: base
+          persist-credentials: false
+
+      # Untrusted data: the head tree is read as source data, never executed.
+      - name: Check out PR head as data
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4 pinned revision
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: head
+          persist-credentials: false
+
+      - name: Python version
+        run: python3 --version
+
+      # The analyzer runs from the trusted checkout; both trees are inputs.
+      # Reporting is the default. For CI gating add --fail-on-new-cycles or
+      # --fail-on-new-violations in a dedicated, reviewed workflow.
+      - name: Diff architecture into the job summary
+        run: |
+          python3 base/architecture_lens.py \
+            --compare base head \
+            --rules base/examples/compare/rules.json \
+            --format markdown >> "$GITHUB_STEP_SUMMARY"
