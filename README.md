@@ -19,6 +19,8 @@ Check those imports against explicit allow/deny security boundary rules for sens
 
 Resolve imports into a package dependency graph, distinguishing internal, external and unknown edges, and detect dependency cycles (strongly connected components) with JSON or Mermaid output.
 
+Compare a base and a head architecture — two source trees, two offline inventory/graph JSON reports, or one of each — and get a deterministic diff of packages, edges, cycles and boundary-policy violations as JSON or PR-ready Markdown.
+
 ## Quick start
 
 Requires Python 3.11+; no third-party runtime packages.
@@ -66,6 +68,20 @@ Resolution is conservative. An import is **internal** only when the most specifi
 
 The synthetic fixture in `examples/graph` has an `example.a` <-> `example.b` cycle, an acyclic `example.c` -> `example.a` edge, one unknown and one external import. Reporting cycles exits `0`; add `--fail-on-cycles` to exit `1` when a cycle is found, for CI gating. An unreadable tree exits `2`. A reported cycle is structural evidence from explicit imports only — same-package use, fully qualified names, reflection and runtime wiring stay invisible, and an unknown edge is not evidence that a dependency is safe or unsafe.
 
+## Base/head architecture diff
+
+Pass `--compare BASE` with the head as the positional argument. Each side is a source tree or an offline JSON report previously printed by this tool (inventory or graph); reports are validated strictly and fail closed with exit `2` on an unknown schema or an inconsistent report, never producing a partial diff:
+
+```sh
+python3 -m architecture_lens examples/compare/head --compare examples/compare/base --rules examples/compare/rules.json
+python3 -m architecture_lens examples/compare/head --compare examples/compare/base --rules examples/compare/rules.json --format markdown
+python3 -m architecture_lens head.json --compare base.json --format markdown
+```
+
+The diff is deterministic and sorted: packages added/removed, import edges added/removed (internal, external and unknown, with source file/line evidence), edges whose resolution changed (reported once as changed, not as a removal plus an addition), and dependency cycles new/resolved. Source lines moving alone is not a change. With `--rules FILE` the same policy is evaluated on both sides and violations are reported new/resolved; with `--base-rules` and `--head-rules` the policy itself is diffed too (default change, rules added/removed/changed by id) and each side is evaluated under its own policy. Inventory reports carry no source locations, so their edges are marked `evidence_absent` instead of inventing locations. A removed and an added package with exactly the same non-empty set of outgoing imports are flagged as a possible rename — `probable` when the pairing is unique, `uncertain` when several packages share the set — but structural evidence never proves a rename, and a rename that rewrites its imports appears as a plain removal plus addition. The Markdown format lists only changes (an unchanged comparison is a summary and one line), ready to paste into a pull request.
+
+The synthetic fixture in `examples/compare` removes a prohibited `example.web` -> `example.db` edge, adds an unknown import and a new `example.db`/`example.service` cycle, and renames `example.oldname` to `example.newname`. Reporting a diff exits `0` even when things changed; `--fail-on-new-cycles` and `--fail-on-new-violations` opt into exit `1` for CI gating, and invalid inputs or flag combinations exit `2`.
+
 ## Architecture
 
 ```mermaid
@@ -79,7 +95,7 @@ See [architecture and threat model](docs/ARCHITECTURE.md) for boundaries and ass
 
 ## Limitations
 
-This is not a full Java parser, call graph, vulnerability scanner or runtime dependency analyzer: only the package/import header is grammar-parsed, the rest of each file is lexically validated and delimiter-checked, so a syntactically invalid method body with balanced delimiters can pass, and unicode escapes are not translated (a declaration spelled with them is an explicit parse failure). Boundary rules and the dependency graph only see explicit imports: same-package use, fully qualified names in code, reflection and runtime wiring are invisible to them, a reported violation does not imply exploitability, and unknown edges mean the import could not be resolved to a declared package — not that it is safe. No builds or project code are executed, and analysis stays read-only.
+This is not a full Java parser, call graph, vulnerability scanner or runtime dependency analyzer: only the package/import header is grammar-parsed, the rest of each file is lexically validated and delimiter-checked, so a syntactically invalid method body with balanced delimiters can pass, and unicode escapes are not translated (a declaration spelled with them is an explicit parse failure). Boundary rules and the dependency graph only see explicit imports: same-package use, fully qualified names in code, reflection and runtime wiring are invisible to them, a reported violation does not imply exploitability, and unknown edges mean the import could not be resolved to a declared package — not that it is safe. The base/head diff inherits those limits: it compares explicit-import structure only, rename candidates are unproven, and a cycle whose membership changes appears as one cycle resolved plus another new. No builds or project code are executed, and analysis stays read-only.
 
 ## Roadmap and contributions
 
