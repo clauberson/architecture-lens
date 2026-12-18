@@ -91,7 +91,7 @@ flowchart LR
     C --> D[Sorted inventory JSON]
 ```
 
-See [architecture and threat model](docs/ARCHITECTURE.md) for boundaries and assumptions.
+See [architecture and threat model](docs/ARCHITECTURE.md) for boundaries and assumptions, and [CI integration](docs/CI-INTEGRATION.md) for a least-privilege, report-only pull-request example with a reproducible synthetic demo.
 
 ## Limitations
 

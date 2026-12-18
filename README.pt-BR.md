@@ -83,6 +83,6 @@ Não é um parser Java completo, grafo de chamadas, scanner de vulnerabilidades 
 
 ## Desenvolvimento e colaboração
 
-Consulte o [roadmap](docs/ROADMAP.md), as [issues](https://github.com/clauberson/architecture-lens/issues), a [arquitetura](docs/ARCHITECTURE.md), a [política de segurança](SECURITY.md) e o [guia de contribuição](CONTRIBUTING.md). Utilize sistemas autorizados e exemplos sintéticos. Não publique credenciais nem informações confidenciais.
+Consulte o [roadmap](docs/ROADMAP.md), as [issues](https://github.com/clauberson/architecture-lens/issues), a [arquitetura](docs/ARCHITECTURE.md), a [integração com CI](docs/CI-INTEGRATION.md) (exemplo least-privilege e somente relatório para pull requests, com demo sintética reproduzível), a [política de segurança](SECURITY.md) e o [guia de contribuição](CONTRIBUTING.md). Utilize sistemas autorizados e exemplos sintéticos. Não publique credenciais nem informações confidenciais.
 
 Licença [Apache-2.0](LICENSE).

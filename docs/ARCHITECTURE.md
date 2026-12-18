@@ -48,4 +48,4 @@ Use a standard-library lexer plus header parser instead of a third-party Java pa
 
 ## Future design
 
-Review the [roadmap](ROADMAP.md). Future integrations require explicit trust assumptions, fixture-driven tests and documented non-goals.
+Review the [roadmap](ROADMAP.md). Future integrations require explicit trust assumptions, fixture-driven tests and documented non-goals. The pull-request integration is specified in [CI integration](CI-INTEGRATION.md): a pinned, report-only example workflow that reads PR trees as data and runs the analyzer from a trusted base checkout.
