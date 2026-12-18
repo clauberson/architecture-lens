@@ -13,7 +13,7 @@ Evidence-based Java architecture analysis and security boundary review for code 
 
 ## Available today
 
-Produce a deterministic package/import inventory from explicitly selected Java source files. Report only syntactic package declarations and explicit imports using a limited line-based heuristic.
+Produce a deterministic package/import inventory from explicitly selected Java source files. Report only syntactic package declarations and explicit imports, extracted by a standard-library Java lexer and compilation-unit header parser (see [ADR-002](docs/ADR-002-java-extractor.md)): declaration-looking text inside comments, strings and text blocks is never reported, multiline declarations are found, and a malformed file fails the whole scan with exit `2` and the file and line as evidence instead of producing a partial inventory.
 
 Check those imports against explicit allow/deny security boundary rules for sensitive package boundaries, reporting the deciding rule and the source file and line as evidence.
 
@@ -79,7 +79,7 @@ See [architecture and threat model](docs/ARCHITECTURE.md) for boundaries and ass
 
 ## Limitations
 
-This is not a Java parser, call graph, vulnerability scanner or runtime dependency analyzer. Comments, text blocks, unusual formatting and generated code may cause false positives or negatives. Boundary rules and the dependency graph only see explicit imports: same-package use, fully qualified names in code, reflection and runtime wiring are invisible to them, a reported violation does not imply exploitability, and unknown edges mean the import could not be resolved to a declared package — not that it is safe. No builds or project code are executed, and analysis stays read-only.
+This is not a full Java parser, call graph, vulnerability scanner or runtime dependency analyzer: only the package/import header is grammar-parsed, the rest of each file is lexically validated and delimiter-checked, so a syntactically invalid method body with balanced delimiters can pass, and unicode escapes are not translated (a declaration spelled with them is an explicit parse failure). Boundary rules and the dependency graph only see explicit imports: same-package use, fully qualified names in code, reflection and runtime wiring are invisible to them, a reported violation does not imply exploitability, and unknown edges mean the import could not be resolved to a declared package — not that it is safe. No builds or project code are executed, and analysis stays read-only.
 
 ## Roadmap and contributions
 

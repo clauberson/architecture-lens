@@ -1,30 +1,298 @@
-"""Heuristic, read-only Java package/import inventory, boundary rules
-and package dependency graph with cycle detection."""
+"""Read-only Java package/import inventory, boundary rules and package
+dependency graph with cycle detection.
+
+Extraction uses a small standard-library Java lexer plus a parser for
+the compilation-unit header (package and import declarations); see
+docs/ADR-002-java-extractor.md for why no third-party parser is used.
+"""
 import argparse
 import json
 import re
 from pathlib import Path
 
 NAME = r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*"
-PACKAGE = re.compile(r"^\s*package\s+(" + NAME + r")\s*;", re.M)
-IMPORT = re.compile(r"^\s*import\s+(static\s+)?(" + NAME + r"(?:\.\*)?)\s*;", re.M)
 PREFIX = re.compile(NAME)
 RULE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-COMMENT = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
 MAX_BYTES = 1024 * 1024
 MAX_FILES = 10000
 MAX_RULES = 1000
 
+# True Java keywords plus the literals true/false/null: none of these may
+# appear as a package or import name segment. Restricted identifiers
+# (record, var, yield, sealed, permits, module, ...) stay legal segments.
+KEYWORDS = frozenset("""
+    abstract assert boolean break byte case catch char class const continue
+    default do double else enum extends final finally float for goto if
+    implements import instanceof int interface long native new package
+    private protected public return short static strictfp super switch
+    synchronized this throw throws transient try void volatile while
+    true false null _
+""".split())
 
-def _strip_comments(source):
-    # Blank comments out instead of deleting them so line numbers in the
-    # remaining text still match the original file. Limited heuristic;
-    # this is not a Java lexer.
-    return COMMENT.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), source)
+
+class ParseError(ValueError):
+    """A .java file that cannot be lexed or whose header is malformed.
+
+    Raised instead of returning a silently partial inventory: callers
+    fail closed (CLI exit 2) with the file and line as evidence.
+    """
+
+
+def _fail(relative, line, message):
+    raise ParseError("%s:%d: %s" % (relative, line, message))
+
+
+def _lex(source, relative):
+    """Tokenize Java source into (kind, text, line) tuples.
+
+    Kinds are "name" (identifiers and keywords), "literal" (string, char,
+    text block and numeric literals, kept whole so their contents can
+    never be mistaken for declarations) and single-character symbols.
+    Comments are consumed and produce no tokens. Unterminated comments
+    or literals raise ParseError at the line where they start.
+    """
+    tokens = []
+    index, line, size = 0, 1, len(source)
+    if source.startswith("\ufeff"):
+        index = 1
+    while index < size:
+        char = source[index]
+        if char in " \t\f":
+            index += 1
+            continue
+        if char in "\r\n":
+            if char == "\r" and source[index + 1:index + 2] == "\n":
+                index += 1
+            index += 1
+            line += 1
+            continue
+        start_line = line
+        if source.startswith("//", index):
+            end = index + 2
+            while end < size and source[end] not in "\r\n":
+                end += 1
+            index = end
+            continue
+        if source.startswith("/*", index):
+            end = source.find("*/", index + 2)
+            if end < 0:
+                _fail(relative, start_line, "unterminated block comment")
+            line += len(re.findall(r"\r\n|\r|\n", source[index:end]))
+            index = end + 2
+            continue
+        if source.startswith('"""', index):
+            index, line = _lex_text_block(source, index, line, relative)
+            tokens.append(("literal", '"""', start_line))
+            continue
+        if char in "\"'":
+            index = _lex_quoted(source, index, relative, start_line)
+            tokens.append(("literal", char, start_line))
+            continue
+        if char.isalpha() or char in "_$":
+            end = index + 1
+            while end < size and (source[end].isalnum()
+                                  or source[end] in "_$"):
+                end += 1
+            tokens.append(("name", source[index:end], start_line))
+            index = end
+            continue
+        if char.isdigit():
+            end = index + 1
+            while end < size and (source[end].isalnum()
+                                  or source[end] in "_."):
+                end += 1
+            tokens.append(("literal", source[index:end], start_line))
+            index = end
+            continue
+        tokens.append((char, char, start_line))
+        index += 1
+    return tokens
+
+
+def _lex_quoted(source, index, relative, start_line):
+    """Return the index just past a string or char literal."""
+    quote = source[index]
+    index += 1
+    while index < len(source):
+        char = source[index]
+        if char == "\\":
+            if source[index + 1:index + 2] in ("\n", "\r", ""):
+                break
+            index += 2
+            continue
+        if char == quote:
+            return index + 1
+        if char in "\r\n":
+            break
+        index += 1
+    kind = "string" if quote == '"' else "char"
+    _fail(relative, start_line, "unterminated %s literal" % kind)
+
+
+def _lex_text_block(source, index, line, relative):
+    """Return (index, line) just past a text block starting at index."""
+    start_line = line
+    index += 3
+    while index < len(source) and source[index] in " \t\f":
+        index += 1
+    if source[index:index + 1] not in ("\n", "\r"):
+        _fail(relative, start_line,
+              "text block opening delimiter must end the line")
+    while index < len(source):
+        if source.startswith('"""', index):
+            return index + 3, line
+        char = source[index]
+        if char == "\\":
+            following = source[index + 1:index + 2]
+            if following == "\n" or (
+                    following == "\r"
+                    and source[index + 2:index + 3] != "\n"):
+                line += 1
+            index += 2
+            continue
+        if char == "\n" or (
+                char == "\r" and source[index + 1:index + 2] != "\n"):
+            line += 1
+        index += 1
+    _fail(relative, start_line, "unterminated text block")
+
+
+def _check_delimiters(tokens, relative):
+    """Reject unbalanced (), {} and [] outside literals and comments."""
+    closing = {")": "(", "}": "{", "]": "["}
+    stack = []
+    for kind, _text, line in tokens:
+        if kind in "([{":
+            stack.append((kind, line))
+        elif kind in closing:
+            if not stack or stack[-1][0] != closing[kind]:
+                _fail(relative, line, "unbalanced %r" % kind)
+            stack.pop()
+    if stack:
+        kind, line = stack[-1]
+        _fail(relative, line, "unclosed %r" % kind)
+
+
+class _Header:
+    """Cursor over tokens for parsing the compilation-unit header."""
+
+    def __init__(self, tokens, relative):
+        self.tokens = tokens
+        self.relative = relative
+        self.position = 0
+
+    def peek(self):
+        if self.position < len(self.tokens):
+            return self.tokens[self.position]
+        return (None, None, self.tokens[-1][2] if self.tokens else 1)
+
+    def take(self):
+        token = self.peek()
+        self.position += 1
+        return token
+
+    def expect(self, kind, what):
+        token = self.take()
+        if token[0] != kind:
+            _fail(self.relative, token[2], "expected %s" % what)
+        return token
+
+    def qualified_name(self, what):
+        """Parse name (.name)*, rejecting keywords as segments."""
+        segments = []
+        while True:
+            kind, text, line = self.take()
+            if kind != "name" or text in KEYWORDS:
+                _fail(self.relative, line,
+                      "expected %s name segment" % what)
+            segments.append(text)
+            if self.peek()[0] != ".":
+                return ".".join(segments)
+            following = (self.tokens[self.position + 1]
+                         if self.position + 1 < len(self.tokens)
+                         else (None, None, line))
+            if following[0] == "*":
+                return ".".join(segments)
+            self.take()
+
+    def annotations(self):
+        """Consume @Name or @Name(balanced arguments) sequences."""
+        while self.peek()[0] == "@":
+            following = (self.tokens[self.position + 1]
+                         if self.position + 1 < len(self.tokens)
+                         else (None, None, self.peek()[2]))
+            if following[1] == "interface":
+                break  # @interface is a type declaration, not an annotation
+            self.take()
+            self.qualified_name("annotation")
+            if self.peek()[0] == "(":
+                depth = 0
+                while True:
+                    kind, _text, line = self.take()
+                    if kind is None:
+                        _fail(self.relative, line,
+                              "unterminated annotation arguments")
+                    if kind == "(":
+                        depth += 1
+                    elif kind == ")":
+                        depth -= 1
+                        if depth == 0:
+                            break
+
+
+def _parse_header(tokens, relative):
+    """Return (package or None, [(imported, static, line), ...]).
+
+    Only the compilation-unit header is parsed: optional annotations,
+    an optional package declaration, then import declarations. A file
+    without a package declaration (default package, module-info)
+    contributes nothing, as before. A malformed package or import
+    declaration, or a misplaced one after the header, is a ParseError
+    rather than a silently skipped or partial result.
+    """
+    header = _Header(tokens, relative)
+    header.annotations()
+    package = None
+    if header.peek()[1] == "package":
+        header.take()
+        package = header.qualified_name("package")
+        header.expect(";", "';' after package declaration")
+    imports = []
+    while header.peek()[1] == "import":
+        _kind, _text, line = header.take()
+        static = False
+        if header.peek()[1] == "static":
+            header.take()
+            static = True
+        elif header.peek()[1] == "module":
+            _fail(relative, line, "module imports are not supported")
+        imported = header.qualified_name("import")
+        if header.peek()[0] == ".":
+            header.take()
+            header.expect("*", "'*' after '.' in import declaration")
+            imported += ".*"
+        header.expect(";", "';' after import declaration")
+        imports.append((imported, static, line))
+    depth = 0
+    for kind, text, line in tokens[header.position:]:
+        if kind == "{":
+            depth += 1
+        elif kind == "}":
+            depth -= 1
+        elif depth == 0 and text in ("package", "import"):
+            _fail(relative, line, "misplaced %s declaration" % text)
+    if package is None:
+        return None, []
+    return package, imports
 
 
 def _scan(root):
-    """Return (declared packages, sorted import evidence tuples)."""
+    """Return (declared packages, sorted import evidence tuples).
+
+    Every .java file is lexed and delimiter-checked, and its header is
+    parsed; a malformed file raises ParseError so no mode reports a
+    silently partial tree.
+    """
     root = Path(root)
     if not root.is_dir():
         raise ValueError("expected directory")
@@ -41,16 +309,15 @@ def _scan(root):
             raw = stream.read(MAX_BYTES + 1)
         if len(raw) > MAX_BYTES:
             raise ValueError("source file too large")
-        source = _strip_comments(raw.decode("utf-8"))
-        match = PACKAGE.search(source)
-        if not match:
-            continue
-        packages.add(match.group(1))
         relative = path.relative_to(root).as_posix()
-        for found in IMPORT.finditer(source):
-            line = source.count("\n", 0, found.start()) + 1
-            edges.add((match.group(1), found.group(2), bool(found.group(1)),
-                       relative, line))
+        tokens = _lex(raw.decode("utf-8"), relative)
+        _check_delimiters(tokens, relative)
+        package, imports = _parse_header(tokens, relative)
+        if package is None:
+            continue
+        packages.add(package)
+        for imported, static, line in imports:
+            edges.add((package, imported, static, relative, line))
     return packages, sorted(edges)
 
 
@@ -327,6 +594,8 @@ def main(argv=None):
     if args.graph is not None:
         try:
             result = graph(args.root)
+        except ParseError as error:
+            parser.exit(2, "error: parse failure: %s\n" % error)
         except (OSError, ValueError, UnicodeError):
             parser.exit(2, "error: unreadable or unsupported source tree\n")
         if args.graph == "mermaid":
@@ -341,12 +610,16 @@ def main(argv=None):
             parser.exit(2, "error: invalid rules file: %s\n" % error)
         try:
             result = check(args.root, config)
+        except ParseError as error:
+            parser.exit(2, "error: parse failure: %s\n" % error)
         except (OSError, ValueError, UnicodeError):
             parser.exit(2, "error: unreadable or unsupported source tree\n")
         print(json.dumps(result, sort_keys=True))
         return 1 if result["violations"] else 0
     try:
         result = inventory(args.root)
+    except ParseError as error:
+        parser.exit(2, "error: parse failure: %s\n" % error)
     except (OSError, ValueError, UnicodeError):
         parser.exit(2, "error: unreadable or unsupported source tree\n")
     print(json.dumps(result, sort_keys=True))
