@@ -2,7 +2,7 @@
 
 ## Current foundation
 
-Produce a deterministic package/import inventory from explicitly selected Java source files. Report only syntactic package declarations and explicit imports using a limited line-based heuristic.
+Produce a deterministic package/import inventory from explicitly selected Java source files. Report only syntactic package declarations and explicit imports, extracted by a standard-library Java lexer and compilation-unit header parser ([ADR-002](ADR-002-java-extractor.md)). Every file is lexed and delimiter-checked; a malformed file aborts the scan with a parse failure naming file and line (CLI exit `2`) instead of yielding a partial inventory.
 
 With `--rules FILE`, evaluate each import edge against explicit allow/deny boundary rules from a JSON policy (package prefixes, most specific rule decides, deny wins a tie, configurable default for unmatched edges) and report violations with the deciding rule and source file/line evidence. Invalid policies fail closed: exit `2`, nothing checked. A violation is structural evidence of a forbidden dependency, never a claim of exploitability.
 
@@ -30,11 +30,15 @@ flowchart LR
 
 ## Known limitations
 
-This is not a Java parser, call graph, vulnerability scanner or runtime dependency analyzer. Comments, text blocks, unusual formatting and generated code may cause false positives or negatives. Boundary rules and cycle detection see explicit imports only: same-package use, fully qualified names in code, reflection and runtime wiring are invisible, so a clean report is not proof a boundary holds at runtime or that no cycle exists. Unknown edges mark imports that could not be resolved to a declared package; they are excluded from the graph rather than guessed, so cycles through undeclared packages are not reported. No builds or project code are executed.
+This is not a full Java parser, call graph, vulnerability scanner or runtime dependency analyzer: only the package/import header is grammar-parsed, bodies are lexically validated and delimiter-checked, unicode escapes are not translated, and module imports are rejected explicitly. Boundary rules and cycle detection see explicit imports only: same-package use, fully qualified names in code, reflection and runtime wiring are invisible, so a clean report is not proof a boundary holds at runtime or that no cycle exists. Unknown edges mark imports that could not be resolved to a declared package; they are excluded from the graph rather than guessed, so cycles through undeclared packages are not reported. No builds or project code are executed.
 
 ## ADR-001: initial implementation
 
 Use Python 3.11+ and the standard library for a small, inspectable foundation and reproducible tests. Defer new dependencies until their security, licensing and maintenance impact has been evaluated. The implementation language is a starting decision, not a restriction on future architecture.
+
+## ADR-002: Java extractor
+
+Use a standard-library lexer plus header parser instead of a third-party Java parser; the comparison (javalang, tree-sitter-java, JavaParser) and the revisit trigger live in [ADR-002](ADR-002-java-extractor.md).
 
 ## Future design
 

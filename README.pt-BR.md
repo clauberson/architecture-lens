@@ -10,7 +10,7 @@ Análise arquitetural Java baseada em evidências e revisão de fronteiras de se
 
 ## Disponível nesta etapa
 
-Produzir inventário determinístico de packages e imports de código Java em diretório explicitamente selecionado, usando uma heurística limitada baseada em linhas.
+Produzir inventário determinístico de packages e imports de código Java em diretório explicitamente selecionado, extraídos por um lexer Java da biblioteca padrão e um parser do cabeçalho da unidade de compilação (veja [ADR-002](docs/ADR-002-java-extractor.md)): texto parecido com declaração dentro de comentários, strings e blocos de texto nunca é reportado, declarações em várias linhas são encontradas, e um arquivo malformado falha a varredura inteira com código `2` e arquivo/linha como evidência, em vez de produzir inventário parcial.
 
 Verificar esses imports contra regras explícitas allow/deny de fronteira de segurança entre camadas/módulos, reportando a regra decisória e o arquivo e a linha de origem como evidência.
 
@@ -63,7 +63,7 @@ A fixture sintética em `examples/graph` tem um ciclo `example.a` <-> `example.b
 
 ## Limitações
 
-Não é parser Java, grafo de chamadas, scanner de vulnerabilidades ou analisador de dependências em runtime. Comentários, blocos de texto, formatação e código gerado podem causar erros. As regras de fronteira e o grafo de dependências só enxergam imports explícitos: uso no mesmo package, nomes totalmente qualificados no código, reflexão e wiring em runtime são invisíveis, uma violação reportada não implica explorabilidade, e arestas desconhecidas significam apenas que o import não pôde ser resolvido para um package declarado — não que seja seguro. Não executa código nem builds, e a análise é somente leitura.
+Não é um parser Java completo, grafo de chamadas, scanner de vulnerabilidades ou analisador de dependências em runtime: só o cabeçalho de package/imports é analisado gramaticalmente, o resto de cada arquivo é validado lexicalmente e quanto a delimitadores, então um corpo de método sintaticamente inválido com delimitadores balanceados pode passar, e escapes unicode não são traduzidos (declaração escrita com eles é falha de parse explícita). As regras de fronteira e o grafo de dependências só enxergam imports explícitos: uso no mesmo package, nomes totalmente qualificados no código, reflexão e wiring em runtime são invisíveis, uma violação reportada não implica explorabilidade, e arestas desconhecidas significam apenas que o import não pôde ser resolvido para um package declarado — não que seja seguro. Não executa código nem builds, e a análise é somente leitura.
 
 ## Desenvolvimento e colaboração
 
