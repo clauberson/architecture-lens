@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.1.0 — experimental pre-release
 
 - Initial experimental CLI foundation for Architecture Lens.
 - Configurable allow/deny security boundary rules (`--rules` JSON policy) with rule and source-line evidence, fail-closed validation and a synthetic example fixture.
@@ -9,4 +9,4 @@
 - Base/head architecture diff (`--compare BASE`, `--format json|markdown`) across source trees or offline inventory/graph reports: deterministic packages/edges/cycles added, removed, changed, new and resolved, possible package renames flagged without claiming proof, missing evidence marked, policy and violation changes with `--rules` or `--base-rules`/`--head-rules`, opt-in `--fail-on-new-cycles`/`--fail-on-new-violations` CI gating and a synthetic base/head fixture.
 - Bilingual documentation, tests, CI and security policy.
 
-No versioned release has been published.
+This GitHub source pre-release is experimental; it is not production-ready or a security certification.
