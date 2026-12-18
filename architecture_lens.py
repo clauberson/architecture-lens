@@ -1,5 +1,5 @@
-"""Read-only Java package/import inventory, boundary rules and package
-dependency graph with cycle detection.
+"""Read-only Java package/import inventory, boundary rules, package
+dependency graph with cycle detection and base/head architecture diff.
 
 Extraction uses a small standard-library Java lexer plus a parser for
 the compilation-unit header (package and import declarations); see
@@ -16,6 +16,9 @@ RULE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 MAX_BYTES = 1024 * 1024
 MAX_FILES = 10000
 MAX_RULES = 1000
+MAX_REPORT_BYTES = 16 * 1024 * 1024
+MAX_REPORT_PACKAGES = 10000
+MAX_REPORT_EDGES = 100000
 
 # True Java keywords plus the literals true/false/null: none of these may
 # appear as a package or import name segment. Restricted identifiers
@@ -392,39 +395,49 @@ def _target_package(imported):
     return imported.rpartition(".")[0] or imported
 
 
-def check(root, config):
-    """Evaluate boundary rules over the import edges under root.
+def _violation(package, imported, config):
+    """Return (is_violation, deciding_rule_id_or_None) for one import.
 
     The most specific matching rule decides (longest from+to prefixes);
     deny wins a tie, so a narrow allow can carve an exception out of a
     broad deny but never the reverse by accident. Edges matched by no
-    rule fall back to the configured default. A violation is structural
-    evidence only; it says nothing about exploitability.
+    rule fall back to the configured default; a default-deny violation
+    has no deciding rule, hence the None id.
+    """
+    target = _target_package(imported)
+    matching = [rule for rule in config["rules"]
+                if _matches(rule["from"], package)
+                and _matches(rule["to"], target)]
+    if matching:
+        specificity = max(len(r["from"]) + len(r["to"]) for r in matching)
+        deciding = [r for r in matching
+                    if len(r["from"]) + len(r["to"]) == specificity]
+        denied = [r for r in deciding if r["effect"] == "deny"]
+        if not denied:
+            return False, None
+        return True, sorted(r["id"] for r in denied)[0]
+    if config["default"] == "allow":
+        return False, None
+    return True, None
+
+
+def check(root, config):
+    """Evaluate boundary rules over the import edges under root.
+
+    A violation is structural evidence only; it says nothing about
+    exploitability.
     """
     violations = []
     _declared, edges = _scan(root)
     for package, imported, _static, relative, line in edges:
-        target = _target_package(imported)
-        matching = [rule for rule in config["rules"]
-                    if _matches(rule["from"], package)
-                    and _matches(rule["to"], target)]
-        if matching:
-            specificity = max(len(r["from"]) + len(r["to"]) for r in matching)
-            deciding = [r for r in matching
-                        if len(r["from"]) + len(r["to"]) == specificity]
-            denied = [r for r in deciding if r["effect"] == "deny"]
-            if not denied:
-                continue
-            rule_id = sorted(r["id"] for r in denied)[0]
-        elif config["default"] == "allow":
+        violated, rule_id = _violation(package, imported, config)
+        if not violated:
             continue
-        else:
-            rule_id = None
         violations.append({
             "rule": rule_id,
             "from": package,
             "import": imported,
-            "target": target,
+            "target": _target_package(imported),
             "source": {"path": relative, "line": line},
         })
     return {
@@ -574,6 +587,501 @@ def render_mermaid(result):
     return "\n".join(lines) + "\n"
 
 
+def _valid_name(name):
+    return (isinstance(name, str) and PREFIX.fullmatch(name) is not None
+            and not any(segment in KEYWORDS
+                        for segment in name.split(".")))
+
+
+def _valid_import(name):
+    if not isinstance(name, str):
+        return False
+    return _valid_name(name[:-2] if name.endswith(".*") else name)
+
+
+def _valid_source(source):
+    if not isinstance(source, dict) or set(source) != {"path", "line"}:
+        return False
+    path, line = source["path"], source["line"]
+    return (isinstance(path, str) and bool(path)
+            and not path.startswith("/") and "\\" not in path
+            and ".." not in path.split("/")
+            and isinstance(line, int) and not isinstance(line, bool)
+            and line >= 1)
+
+
+def _snapshot_from_inventory(report):
+    """Validate an inventory report and resolve it into a snapshot.
+
+    Inventory reports carry no source locations, so every edge keeps
+    source None: missing evidence is marked downstream, never invented.
+    """
+    entries = report["packages"]
+    if not isinstance(entries, list) or len(entries) > MAX_REPORT_PACKAGES:
+        raise ValueError("invalid inventory report: packages")
+    declared = []
+    for entry in entries:
+        if (not isinstance(entry, dict)
+                or set(entry) != {"name", "imports"}
+                or not _valid_name(entry["name"])
+                or not isinstance(entry["imports"], list)
+                or len(entry["imports"]) > MAX_REPORT_EDGES
+                or not all(_valid_import(name) for name in entry["imports"])
+                or len(set(entry["imports"])) != len(entry["imports"])):
+            raise ValueError("invalid inventory report: package entry")
+        declared.append(entry["name"])
+    if len(set(declared)) != len(declared):
+        raise ValueError("invalid inventory report: duplicate package")
+    known = set(declared)
+    edges = []
+    for entry in entries:
+        for imported in entry["imports"]:
+            kind, target = _resolve(imported, False, known)
+            edges.append({"from": entry["name"], "to": target,
+                          "import": imported, "kind": kind, "source": None})
+    if len(edges) > MAX_REPORT_EDGES:
+        raise ValueError("invalid inventory report: too many edges")
+    internal = [(edge["from"], edge["to"]) for edge in edges
+                if edge["kind"] == "internal"]
+    return {"packages": sorted(known), "edges": edges,
+            "cycles": _cycles(known, internal)}
+
+
+def _snapshot_from_graph(report):
+    """Validate a graph report strictly and return it as a snapshot.
+
+    The report must be internally consistent: known packages only,
+    internal edges pointing at a declared package prefix of the
+    import, external/unknown edges without a target, and cycles equal
+    to the recomputed SCCs. Anything else fails closed.
+    """
+    packages, edges, cycles = (report["packages"], report["edges"],
+                               report["cycles"])
+    if (not isinstance(packages, list)
+            or len(packages) > MAX_REPORT_PACKAGES
+            or not all(_valid_name(name) for name in packages)
+            or len(set(packages)) != len(packages)):
+        raise ValueError("invalid graph report: packages")
+    known = set(packages)
+    roots = {name.split(".")[0] for name in known}
+    if not isinstance(edges, list) or len(edges) > MAX_REPORT_EDGES:
+        raise ValueError("invalid graph report: edges")
+    seen = set()
+    by_import = {}
+    for edge in edges:
+        if (not isinstance(edge, dict)
+                or set(edge) != {"from", "to", "import", "kind", "source"}
+                or edge["from"] not in known
+                or not _valid_import(edge["import"])
+                or edge["kind"] not in ("internal", "external", "unknown")
+                or not _valid_source(edge["source"])):
+            raise ValueError("invalid graph report: edge entry")
+        name = (edge["import"][:-2] if edge["import"].endswith(".*")
+                else edge["import"])
+        if edge["kind"] == "internal":
+            if edge["to"] not in known or not _matches(edge["to"], name):
+                raise ValueError("invalid graph report: internal target")
+        elif edge["to"] is not None:
+            raise ValueError("invalid graph report: unresolved target")
+        if edge["kind"] == "external" and name.split(".")[0] in roots:
+            raise ValueError("invalid graph report: external root")
+        if edge["kind"] == "unknown" and name.split(".")[0] not in roots:
+            raise ValueError("invalid graph report: unknown root")
+        identity = (edge["from"], edge["import"], edge["kind"], edge["to"],
+                    edge["source"]["path"], edge["source"]["line"])
+        if identity in seen:
+            raise ValueError("invalid graph report: duplicate edge")
+        seen.add(identity)
+        key = (edge["from"], edge["import"])
+        if by_import.setdefault(key, (edge["kind"], edge["to"])) != (
+                edge["kind"], edge["to"]):
+            raise ValueError("invalid graph report: conflicting edge")
+    if (not isinstance(cycles, list)
+            or not all(isinstance(cycle, list) and cycle
+                       and all(name in known for name in cycle)
+                       and cycle == sorted(set(cycle))
+                       for cycle in cycles)
+            or cycles != sorted(cycles)):
+        raise ValueError("invalid graph report: cycles")
+    internal = [(edge["from"], edge["to"]) for edge in edges
+                if edge["kind"] == "internal"]
+    if cycles != _cycles(known, internal):
+        raise ValueError("invalid graph report: cycles do not match edges")
+    return {"packages": sorted(known), "edges": edges, "cycles": cycles}
+
+
+def load_snapshot(path):
+    """Load one compare input: a source tree or an offline JSON report.
+
+    Reports are the inventory or graph JSON this tool prints. They are
+    validated strictly and fail closed (ValueError): an unknown schema
+    or inconsistent report never produces a partial diff.
+    """
+    path = Path(path)
+    if path.is_dir():
+        result = graph(path)
+        return {"packages": result["packages"], "edges": result["edges"],
+                "cycles": result["cycles"]}
+    if path.is_symlink() or not path.is_file():
+        raise ValueError("compare input not found: %s" % path)
+    with path.open("rb") as stream:
+        raw = stream.read(MAX_REPORT_BYTES + 1)
+    if len(raw) > MAX_REPORT_BYTES:
+        raise ValueError("compare report too large: %s" % path)
+    try:
+        report = json.loads(raw.decode("utf-8"))
+    except (UnicodeError, json.JSONDecodeError) as error:
+        raise ValueError("compare input is not a source tree or JSON "
+                         "report: %s" % path) from error
+    if not isinstance(report, dict):
+        raise ValueError("invalid compare report: %s" % path)
+    version = report.get("schema_version")
+    if not isinstance(version, int) or isinstance(version, bool) \
+            or version != 1:
+        raise ValueError("unsupported compare report schema_version")
+    if set(report) == {"schema_version", "packages"}:
+        return _snapshot_from_inventory(report)
+    if set(report) == {"schema_version", "packages", "edges", "cycles"}:
+        return _snapshot_from_graph(report)
+    raise ValueError("compare report must be an inventory or graph report")
+
+
+def _aggregate_edges(edges):
+    """Group edge occurrences by identity, keeping sorted evidence."""
+    grouped = {}
+    for edge in edges:
+        key = (edge["from"], edge["import"], edge["kind"], edge["to"])
+        entry = grouped.setdefault(key, {
+            "from": edge["from"], "to": edge["to"],
+            "import": edge["import"], "kind": edge["kind"], "sources": []})
+        if edge["source"] is not None \
+                and edge["source"] not in entry["sources"]:
+            entry["sources"].append(edge["source"])
+    for entry in grouped.values():
+        entry["sources"].sort(key=lambda s: (s["path"], s["line"]))
+        entry["evidence_absent"] = not entry["sources"]
+    return grouped
+
+
+def _edge_sort_key(entry):
+    return (entry["from"], entry["import"], entry["kind"],
+            entry["to"] or "")
+
+
+def _rename_candidates(base, head, removed, added):
+    """Flag probable package renames from identical outgoing imports.
+
+    Structural evidence can never prove a rename, so a removed and an
+    added package sharing exactly the same non-empty set of outgoing
+    imports is only a candidate: "probable" when the pairing is unique
+    on both sides, "uncertain" when several packages share the set.
+    A rename that also rewrites its imports shows up as a plain
+    removal plus addition, with no candidate claimed.
+    """
+    def outgoing(snapshot):
+        imports = {}
+        for edge in snapshot["edges"]:
+            imports.setdefault(edge["from"], set()).add(edge["import"])
+        return imports
+
+    base_imports, head_imports = outgoing(base), outgoing(head)
+    candidates = []
+    for package in removed:
+        signature = base_imports.get(package, set())
+        if not signature:
+            continue
+        matches = [name for name in added
+                   if head_imports.get(name, set()) == signature]
+        if not matches:
+            continue
+        unique = len(matches) == 1 and sum(
+            1 for name in removed
+            if base_imports.get(name, set()) == signature) == 1
+        candidates.append({
+            "removed": package,
+            "added": matches,
+            "confidence": "probable" if unique else "uncertain",
+            "basis": "identical outgoing import set",
+            "imports": sorted(signature),
+        })
+    return candidates
+
+
+def _snapshot_violations(snapshot, config):
+    grouped = {}
+    for edge in snapshot["edges"]:
+        violated, rule_id = _violation(edge["from"], edge["import"], config)
+        if not violated:
+            continue
+        key = (rule_id, edge["from"], edge["import"])
+        entry = grouped.setdefault(key, {
+            "rule": rule_id, "from": edge["from"],
+            "import": edge["import"],
+            "target": _target_package(edge["import"]), "sources": []})
+        if edge["source"] is not None \
+                and edge["source"] not in entry["sources"]:
+            entry["sources"].append(edge["source"])
+    for entry in grouped.values():
+        entry["sources"].sort(key=lambda s: (s["path"], s["line"]))
+        entry["evidence_absent"] = not entry["sources"]
+    return grouped
+
+
+def _policy_diff(base, head, base_config, head_config):
+    base_rules = {rule["id"]: rule for rule in base_config["rules"]}
+    head_rules = {rule["id"]: rule for rule in head_config["rules"]}
+    base_violations = _snapshot_violations(base, base_config)
+    head_violations = _snapshot_violations(head, head_config)
+    sort_key = lambda entry: (entry["rule"] or "", entry["from"],
+                              entry["import"])
+    return {
+        "default": {"base": base_config["default"],
+                    "head": head_config["default"],
+                    "changed": base_config["default"]
+                    != head_config["default"]},
+        "rules_added": [head_rules[name] for name in sorted(head_rules)
+                        if name not in base_rules],
+        "rules_removed": [base_rules[name] for name in sorted(base_rules)
+                          if name not in head_rules],
+        "rules_changed": [
+            {"id": name, "base": base_rules[name], "head": head_rules[name]}
+            for name in sorted(base_rules)
+            if name in head_rules and base_rules[name] != head_rules[name]],
+        "violations": {
+            "new": sorted((head_violations[key] for key in head_violations
+                           if key not in base_violations), key=sort_key),
+            "resolved": sorted((base_violations[key]
+                                for key in base_violations
+                                if key not in head_violations), key=sort_key),
+            "unchanged_count": len(set(base_violations)
+                                   & set(head_violations)),
+        },
+    }
+
+
+def compare(base, head, base_config=None, head_config=None):
+    """Deterministic architecture diff between two snapshots.
+
+    Packages and import edges are reported added/removed; an edge whose
+    resolution kind or target changed is reported once as changed, not
+    as a removal plus an addition. Source locations moving alone is
+    not a change. Cycles are compared as component sets. Policy and
+    violation changes are included only when rules are supplied (the
+    same config for both sides, or one per side). Everything is
+    sorted, so identical inputs always produce identical output.
+    """
+    base_packages, head_packages = set(base["packages"]), set(head["packages"])
+    packages_added = sorted(head_packages - base_packages)
+    packages_removed = sorted(base_packages - head_packages)
+
+    base_edges = _aggregate_edges(base["edges"])
+    head_edges = _aggregate_edges(head["edges"])
+    changed, changed_keys = [], set()
+    base_by_import = {(e["from"], e["import"]): e
+                      for e in base_edges.values()}
+    head_by_import = {(e["from"], e["import"]): e
+                      for e in head_edges.values()}
+    for key in sorted(set(base_by_import) & set(head_by_import)):
+        before, after = base_by_import[key], head_by_import[key]
+        if (before["kind"], before["to"]) == (after["kind"], after["to"]):
+            continue
+        changed.append({
+            "from": key[0], "import": key[1],
+            "base": {"kind": before["kind"], "to": before["to"],
+                     "sources": before["sources"],
+                     "evidence_absent": before["evidence_absent"]},
+            "head": {"kind": after["kind"], "to": after["to"],
+                     "sources": after["sources"],
+                     "evidence_absent": after["evidence_absent"]},
+        })
+        changed_keys.add(key)
+    edges_added = sorted(
+        (entry for key, entry in head_edges.items()
+         if key not in base_edges
+         and (entry["from"], entry["import"]) not in changed_keys),
+        key=_edge_sort_key)
+    edges_removed = sorted(
+        (entry for key, entry in base_edges.items()
+         if key not in head_edges
+         and (entry["from"], entry["import"]) not in changed_keys),
+        key=_edge_sort_key)
+
+    base_cycles = {tuple(cycle) for cycle in base["cycles"]}
+    head_cycles = {tuple(cycle) for cycle in head["cycles"]}
+    cycles_new = sorted(list(cycle) for cycle in head_cycles - base_cycles)
+    cycles_resolved = sorted(list(cycle)
+                             for cycle in base_cycles - head_cycles)
+
+    policy = None
+    if base_config is not None:
+        policy = _policy_diff(base, head, base_config,
+                              head_config if head_config is not None
+                              else base_config)
+
+    summary = {
+        "packages_added": len(packages_added),
+        "packages_removed": len(packages_removed),
+        "edges_added": len(edges_added),
+        "edges_removed": len(edges_removed),
+        "edges_changed": len(changed),
+        "cycles_new": len(cycles_new),
+        "cycles_resolved": len(cycles_resolved),
+        "violations_new": (len(policy["violations"]["new"])
+                           if policy else None),
+        "violations_resolved": (len(policy["violations"]["resolved"])
+                                if policy else None),
+    }
+    policy_changed = policy is not None and (
+        policy["default"]["changed"] or policy["rules_added"]
+        or policy["rules_removed"] or policy["rules_changed"])
+    return {
+        "schema_version": 1,
+        "status": ("changed" if any(summary.values()) or policy_changed
+                   else "unchanged"),
+        "summary": summary,
+        "packages": {"added": packages_added, "removed": packages_removed},
+        "edges": {"added": edges_added, "removed": edges_removed,
+                  "changed": changed},
+        "cycles": {"new": cycles_new, "resolved": cycles_resolved},
+        "rename_candidates": _rename_candidates(
+            base, head, packages_removed, packages_added),
+        "policy": policy,
+    }
+
+
+def _markdown_cell(text):
+    return str(text).replace("|", "\\|").replace("`", "'")
+
+
+def _evidence(sources):
+    if not sources:
+        return "absent"
+    return ", ".join("%s:%d" % (source["path"], source["line"])
+                     for source in sources)
+
+
+def render_markdown_diff(result):
+    """Render a compare result as PR-ready Markdown.
+
+    Only changes are listed; an unchanged comparison is a summary and
+    one line, never a dump of the whole inventory.
+    """
+    summary = result["summary"]
+    lines = ["## Architecture diff", ""]
+    counts = [
+        "%d package(s) added" % summary["packages_added"],
+        "%d removed" % summary["packages_removed"],
+        "%d edge(s) added" % summary["edges_added"],
+        "%d removed" % summary["edges_removed"],
+        "%d changed" % summary["edges_changed"],
+        "%d cycle(s) new" % summary["cycles_new"],
+        "%d resolved" % summary["cycles_resolved"],
+    ]
+    if summary["violations_new"] is not None:
+        counts.append("%d violation(s) new" % summary["violations_new"])
+        counts.append("%d resolved" % summary["violations_resolved"])
+    lines.append("Summary: " + ", ".join(counts) + ".")
+    if result["status"] == "unchanged":
+        lines += ["", "No architecture changes detected."]
+        return "\n".join(lines) + "\n"
+
+    def section(title):
+        lines.extend(["", "### " + title, ""])
+
+    def package_list(title, names):
+        if names:
+            section(title)
+            lines.extend("- `%s`" % _markdown_cell(name) for name in names)
+
+    def edge_table(title, edges):
+        if not edges:
+            return
+        section(title)
+        lines.append("| From | Import | Kind | To | Evidence |")
+        lines.append("| --- | --- | --- | --- | --- |")
+        for edge in edges:
+            lines.append("| `%s` | `%s` | %s | %s | %s |" % (
+                _markdown_cell(edge["from"]),
+                _markdown_cell(edge["import"]), edge["kind"],
+                "`%s`" % _markdown_cell(edge["to"]) if edge["to"] else "—",
+                _markdown_cell(_evidence(edge["sources"]))))
+
+    package_list("Packages added", result["packages"]["added"])
+    package_list("Packages removed", result["packages"]["removed"])
+    edge_table("Edges added", result["edges"]["added"])
+    edge_table("Edges removed", result["edges"]["removed"])
+    if result["edges"]["changed"]:
+        section("Edges changed")
+        lines.append("| From | Import | Base | Head | Evidence |")
+        lines.append("| --- | --- | --- | --- | --- |")
+        for edge in result["edges"]["changed"]:
+            lines.append("| `%s` | `%s` | %s → %s | %s → %s | %s |" % (
+                _markdown_cell(edge["from"]),
+                _markdown_cell(edge["import"]),
+                edge["base"]["kind"], edge["base"]["to"] or "—",
+                edge["head"]["kind"], edge["head"]["to"] or "—",
+                _markdown_cell(_evidence(edge["head"]["sources"]))))
+    if result["rename_candidates"]:
+        section("Possible package renames")
+        for candidate in result["rename_candidates"]:
+            lines.append("- `%s` → %s (%s, %s; not proven)" % (
+                _markdown_cell(candidate["removed"]),
+                ", ".join("`%s`" % _markdown_cell(name)
+                          for name in candidate["added"]),
+                candidate["confidence"], candidate["basis"]))
+    for title, cycles in (("Cycles new", result["cycles"]["new"]),
+                          ("Cycles resolved", result["cycles"]["resolved"])):
+        if cycles:
+            section(title)
+            lines.extend("- " + ", ".join("`%s`" % _markdown_cell(name)
+                                           for name in cycle)
+                         for cycle in cycles)
+    policy = result["policy"]
+    if policy is not None:
+        if policy["default"]["changed"] or policy["rules_added"] \
+                or policy["rules_removed"] or policy["rules_changed"]:
+            section("Policy changes")
+            if policy["default"]["changed"]:
+                lines.append("- Default: `%s` → `%s`"
+                             % (policy["default"]["base"],
+                                policy["default"]["head"]))
+            for verb, rules in (("Rule added", policy["rules_added"]),
+                                ("Rule removed", policy["rules_removed"])):
+                for rule in rules:
+                    lines.append("- %s: `%s` (%s `%s` → `%s`)" % (
+                        verb, _markdown_cell(rule["id"]), rule["effect"],
+                        _markdown_cell(rule["from"]),
+                        _markdown_cell(rule["to"])))
+            for change in policy["rules_changed"]:
+                lines.append("- Rule changed: `%s` (%s `%s` → `%s` becomes "
+                             "%s `%s` → `%s`)" % (
+                                 _markdown_cell(change["id"]),
+                                 change["base"]["effect"],
+                                 _markdown_cell(change["base"]["from"]),
+                                 _markdown_cell(change["base"]["to"]),
+                                 change["head"]["effect"],
+                                 _markdown_cell(change["head"]["from"]),
+                                 _markdown_cell(change["head"]["to"])))
+        for title, violations in (
+                ("Violations new", policy["violations"]["new"]),
+                ("Violations resolved", policy["violations"]["resolved"])):
+            if not violations:
+                continue
+            section(title)
+            lines.append("| Rule | From | Import | Evidence |")
+            lines.append("| --- | --- | --- | --- |")
+            for violation in violations:
+                lines.append("| %s | `%s` | `%s` | %s |" % (
+                    "`%s`" % _markdown_cell(violation["rule"])
+                    if violation["rule"] else "(default deny)",
+                    _markdown_cell(violation["from"]),
+                    _markdown_cell(violation["import"]),
+                    _markdown_cell(_evidence(violation["sources"]))))
+    lines += ["", "Structural evidence from explicit imports only; "
+              "absent evidence is marked, never inferred."]
+    return "\n".join(lines) + "\n"
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("root", type=Path)
@@ -586,11 +1094,82 @@ def main(argv=None):
     parser.add_argument("--fail-on-cycles", action="store_true",
                         help="with --graph, exit 1 when a dependency cycle "
                              "is found (default: report cycles, exit 0)")
+    parser.add_argument("--compare", type=Path, metavar="BASE",
+                        help="compare BASE against the positional head; "
+                             "each side is a source tree or an offline "
+                             "inventory/graph JSON report")
+    parser.add_argument("--format", choices=("json", "markdown"),
+                        default="json",
+                        help="with --compare, output format (default json; "
+                             "markdown is PR-ready)")
+    parser.add_argument("--base-rules", type=Path, metavar="FILE",
+                        help="with --compare and --head-rules, boundary "
+                             "rules for the base side")
+    parser.add_argument("--head-rules", type=Path, metavar="FILE",
+                        help="with --compare and --base-rules, boundary "
+                             "rules for the head side")
+    parser.add_argument("--fail-on-new-cycles", action="store_true",
+                        help="with --compare, exit 1 when the head adds a "
+                             "dependency cycle (default: report, exit 0)")
+    parser.add_argument("--fail-on-new-violations", action="store_true",
+                        help="with --compare and rules, exit 1 when the "
+                             "head adds a boundary violation")
     args = parser.parse_args(argv)
+    if args.compare is not None and args.graph is not None:
+        parser.exit(2, "error: --compare and --graph are mutually "
+                       "exclusive\n")
     if args.rules is not None and args.graph is not None:
         parser.exit(2, "error: --rules and --graph are mutually exclusive\n")
     if args.fail_on_cycles and args.graph is None:
-        parser.exit(2, "error: --fail-on-cycles requires --graph\n")
+        parser.exit(2, "error: --fail-on-cycles requires --graph "
+                       "(with --compare use --fail-on-new-cycles)\n")
+    if args.compare is None:
+        if args.format != "json":
+            parser.exit(2, "error: --format requires --compare\n")
+        if args.base_rules is not None or args.head_rules is not None:
+            parser.exit(2, "error: --base-rules/--head-rules require "
+                           "--compare\n")
+        if args.fail_on_new_cycles or args.fail_on_new_violations:
+            parser.exit(2, "error: --fail-on-new-* requires --compare\n")
+    else:
+        if (args.base_rules is None) != (args.head_rules is None):
+            parser.exit(2, "error: --base-rules and --head-rules must be "
+                           "given together\n")
+        if args.rules is not None and args.base_rules is not None:
+            parser.exit(2, "error: --rules and --base-rules/--head-rules "
+                           "are mutually exclusive\n")
+        if args.fail_on_new_violations and args.rules is None \
+                and args.base_rules is None:
+            parser.exit(2, "error: --fail-on-new-violations requires "
+                           "rules\n")
+    if args.compare is not None:
+        try:
+            base_config = head_config = None
+            if args.rules is not None:
+                base_config = load_rules(args.rules)
+            elif args.base_rules is not None:
+                base_config = load_rules(args.base_rules)
+                head_config = load_rules(args.head_rules)
+        except (OSError, ValueError) as error:
+            parser.exit(2, "error: invalid rules file: %s\n" % error)
+        try:
+            result = compare(load_snapshot(args.compare),
+                             load_snapshot(args.root),
+                             base_config, head_config)
+        except ParseError as error:
+            parser.exit(2, "error: parse failure: %s\n" % error)
+        except (OSError, ValueError, UnicodeError) as error:
+            parser.exit(2, "error: invalid compare input: %s\n" % error)
+        if args.format == "markdown":
+            print(render_markdown_diff(result), end="")
+        else:
+            print(json.dumps(result, sort_keys=True))
+        if args.fail_on_new_cycles and result["cycles"]["new"]:
+            return 1
+        if args.fail_on_new_violations \
+                and result["summary"]["violations_new"]:
+            return 1
+        return 0
     if args.graph is not None:
         try:
             result = graph(args.root)
