@@ -10,4 +10,4 @@ There is no guaranteed response SLA. Coordinate public disclosure with maintaine
 
 ## Boundaries
 
-Use only systems, files and artifacts you own or are authorized to inspect. Do not execute untrusted input, upload sensitive reports or rely on a negative finding as proof of safety. This is not a Java parser, call graph, vulnerability scanner or runtime dependency analyzer. Comments, text blocks, unusual formatting and generated code may cause false positives or negatives. No builds or project code are executed.
+Use only systems, files and artifacts you own or are authorized to inspect. Do not execute untrusted input, upload sensitive reports or rely on a negative finding as proof of safety. This is not a full Java parser, call graph, vulnerability scanner or runtime dependency analyzer. No builds or project code are executed. Analysis is read-only and local-only; see the [trust boundaries](docs/ARCHITECTURE.md#trust-boundaries) for symlinks, generated-source exclusions, resource limits, report contents and exit behavior. Generated-source directories are excluded, so hand-written source placed there is invisible to the scan.

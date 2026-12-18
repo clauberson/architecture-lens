@@ -97,6 +97,8 @@ See [architecture and threat model](docs/ARCHITECTURE.md) for boundaries and ass
 
 This is not a full Java parser, call graph, vulnerability scanner or runtime dependency analyzer: only the package/import header is grammar-parsed, the rest of each file is lexically validated and delimiter-checked, so a syntactically invalid method body with balanced delimiters can pass, and unicode escapes are not translated (a declaration spelled with them is an explicit parse failure). Boundary rules and the dependency graph only see explicit imports: same-package use, fully qualified names in code, reflection and runtime wiring are invisible to them, a reported violation does not imply exploitability, and unknown edges mean the import could not be resolved to a declared package — not that it is safe. The base/head diff inherits those limits: it compares explicit-import structure only, rename candidates are unproven, and a cycle whose membership changes appears as one cycle resolved plus another new. No builds or project code are executed, and analysis stays read-only.
 
+See the [trust boundaries](docs/ARCHITECTURE.md#trust-boundaries) for local-only scope, symlink and generated-source exclusions, resource limits, output scope and exit codes. Directories named `generated`, `generated-sources` or `generated-test-sources` are skipped, so hand-written source placed there is invisible to the scan.
+
 ## Roadmap and contributions
 
 See [ROADMAP](docs/ROADMAP.md) and [GitHub issues](https://github.com/clauberson/architecture-lens/issues) for planned capabilities. Unimplemented features are not presented as available.

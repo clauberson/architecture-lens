@@ -20,6 +20,14 @@ MAX_REPORT_BYTES = 16 * 1024 * 1024
 MAX_REPORT_PACKAGES = 10000
 MAX_REPORT_EDGES = 100000
 
+# Directory components whose contents are build output, not authored
+# source: Maven target/generated-sources and Gradle build/generated both
+# match. Matched anywhere below the explicitly selected root; the root
+# itself is never excluded because the operator chose it.
+GENERATED_DIRS = frozenset({
+    "generated", "generated-sources", "generated-test-sources",
+})
+
 # True Java keywords plus the literals true/false/null: none of these may
 # appear as a package or import name segment. Restricted identifiers
 # (record, var, yield, sealed, permits, module, ...) stay legal segments.
@@ -289,6 +297,25 @@ def _parse_header(tokens, relative):
     return package, imports
 
 
+def _excluded(path, root):
+    """Decide whether a discovered .java path is outside the scan scope.
+
+    Generated-source directories are skipped by name, and a file below a
+    symlinked directory is skipped even on Python versions where rglob
+    recurses into links. No excluded file is opened or counted toward the
+    file limit. The operator-selected root itself is always in scope.
+    """
+    relative = path.relative_to(root)
+    if any(part in GENERATED_DIRS for part in relative.parts[:-1]):
+        return True
+    parent = path.parent
+    while parent != root and parent != parent.parent:
+        if parent.is_symlink():
+            return True
+        parent = parent.parent
+    return False
+
+
 def _scan(root):
     """Return (declared packages, sorted import evidence tuples).
 
@@ -303,7 +330,7 @@ def _scan(root):
     edges = set()
     count = 0
     for path in root.rglob("*.java"):
-        if path.is_symlink() or not path.is_file():
+        if path.is_symlink() or not path.is_file() or _excluded(path, root):
             continue
         count += 1
         if count > MAX_FILES:
